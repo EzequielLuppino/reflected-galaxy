@@ -1,0 +1,15 @@
+[package]
+name = "reflected-galaxy"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Reflected Galaxy: traced reflections, refraction and per-kind Reflections settings for Starship v1.0.0's path tracer (unofficial mod)"
+
+[[bin]]
+name = "ReflectedGalaxy"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true

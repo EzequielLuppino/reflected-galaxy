@@ -1,0 +1,1152 @@
+--- a/crates/gx/src/frame.rs
++++ b/crates/gx/src/frame.rs
+@@ -386,6 +386,10 @@
+     /// The larger copy to show in its place once it is loaded. `rgba` is shown until then, and
+     /// if it cannot be loaded.
+     pub hd: Option<HdCopy>,
++    /// (Local patch.) The key the game's texture is known by (`sb4_hd::texture_key` of its
++    /// largest level), where it has one: the renderer finds by it what the path tracer's
++    /// reflections take the texture's draws for (coins, fruit, ...).
++    pub key: Option<u64>,
+ }
+ 
+ /// A larger copy of a texture, and where it is read from.
+--- a/crates/gx/src/texture.rs
++++ b/crates/gx/src/texture.rs
+@@ -525,7 +525,17 @@
+     if let Some((replacements, content)) = repaint {
+         replacements.repaint(content, key.width, key.height, key.levels, &mut rgba);
+     }
+-    TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd }
++    TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, key: upload_key(key, data) }
++}
++
++/// (Local patch.) The key a texture is known by (`sb4_hd::texture_key` of its largest level), for
++/// `TextureUpload::key`, pack or no pack; none for a paletted one (as `content_key`).
++fn upload_key(key: &TextureKey, data: &[u8]) -> Option<u64> {
++    if is_paletted(key.format) {
++        return None;
++    }
++    let base = data.get(..level_size(key.format, key.width, key.height) as usize)?;
++    Some(sb4_hd::texture_key(key.format, key.width, key.height, base, None))
+ }
+ 
+ type TextureLog = Option<std::sync::Mutex<(std::fs::File, HashSet<(u64, u32, bool)>)>>;
+@@ -779,7 +789,8 @@
+         let (variant, hd) = copies.pick(hd_copy);
+         let mut ids = [None; 3];
+         ids[variant] = Some(id);
+-        uploads.push(TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd });
++        let known = content.or_else(|| upload_key(&key, data));
++        uploads.push(TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, key: known });
+         self.entries.insert(key, Entry { hash, ids, hd: hd_copy, content, repainted, generation, checked: frame, used: frame });
+         id
+     }
+--- a/crates/look/src/settings.rs
++++ b/crates/look/src/settings.rs
+@@ -1694,6 +1694,21 @@
+                     color::FAINT,
+                 );
+             }
++            // (Local patch.) How strong the traced reflections are on each kind of thing.
++            rows.space(8.0);
++            rows.heading(ui, cx, "Reflections");
++            rows.note(
++                ui,
++                cx,
++                "How strongly each kind of thing reflects the traced scene: 100% as it is, 0% not at all, 200% as a mirror. Characters are everything the game's lights light.",
++                color::FAINT,
++            );
++            let most = f32::from(sb4_settings::MAX_REFLECTION);
++            for (&(name, id), value) in sb4_settings::REFLECTIONS.iter().zip(graphics.reflections_mut()) {
++                let mut v = f32::from(*value);
++                page::slider_row(ui, cx, rows, name, id, &mut v, (0.0, most, 5.0, 10.0), |v| format!("{v:.0}%"), on);
++                *value = v.round().clamp(0.0, most) as u8;
++            }
+         }
+     }
+ 
+--- a/crates/render/shaders/pathtrace.wgsl
++++ b/crates/render/shaders/pathtrace.wgsl
+@@ -87,6 +87,24 @@
+     // `phase`th (across, then down), another each picture.
+     rate: u32,
+     phase: u32,
++    // (Local patch.) How strong the reflections are on each kind of thing, in percent, a byte
++    // each, four to a word, in the order of the settings' (see `reflection_setting`).
++    reflections0: u32,
++    reflections1: u32,
++    reflections2: u32,
++}
++
++// (Local patch.) The strength of reflections the settings give the `i`th kind of thing (see
++// `sb4_settings::REFLECTIONS`: 0 characters, 1 fruit, 2 water, 3 mud, 4 crystals, 5 glass, 6 star
++// bits, 7 metal, 8 coins), in percent.
++fn reflection_setting(i: u32) -> u32 {
++    var word = trace.reflections0;
++    if (i >= 8u) {
++        word = trace.reflections2;
++    } else if (i >= 4u) {
++        word = trace.reflections1;
++    }
++    return (word >> (8u * (i % 4u))) & 255u;
+ }
+ 
+ const NO_RECORD: u32 = 0xFFFFFFFFu;
+@@ -459,6 +477,14 @@
+     // Whether it is glass (see `surface`): shiny, but it reflects what is around it, not the sky,
+     // whose light the game gave it already.
+     glass: bool,
++    // (Local patch.) Whether it is shiny for its pictures of a reflection (see `env_kind` in
++    // uber.wgsl): it reflects as metal does, its colour tinting the reflection in the raster pass.
++    mirror: bool,
++    // (And how: its kind, `env_kind`; how much of its drawn colour it gives up for the reflection,
++    // and what it reflects head on, `env_mix`.)
++    env_kind: u32,
++    env_share: f32,
++    env_head_on: f32,
+     // Whether its corners, as the game gave them, look clockwise from where the ray came.
+     clockwise: bool,
+     // Whether it is seen through (thin: light from behind it comes through it).
+@@ -653,7 +679,6 @@
+     }
+     s.shine = min(s.shine, vec3<f32>(1.0));
+     s.shiny = any(s.shine > vec3<f32>(0.5 / 255.0));
+-
+     if (with_color) {
+         s.color = stages_color(prim, w, dir, width);
+         // Glass: solid, but blended by its alpha (bit 9), less than whole there. It reflects
+@@ -664,6 +689,29 @@
+             s.glass = true;
+         }
+     }
++
++    // (Local patch.) But what is drawn with pictures of reflections (coins, the grey crystals,
++    // chrome, metal, stone with a highlight map: see `env_kind`), or what the settings make
++    // reflect more than that (`env_strength`: its textures' kind's, metal's, characters'),
++    // reflects what is around it, traced, as a mirror does, as much as `env_mix` says. (The raster
++    // pass takes as much of its drawn colour away, and tints the reflection.) For metal, its stages
++    // must have run: they had, with its colour; else they run here.
++    if (wants_mirror) {
++        let kind = env_kind();
++        if (kind == 1u && !with_color) {
++            _ = stages_color(prim, w, dir, width);
++        }
++        s.env_kind = kind;
++        let k = env_strength(kind, (rec.flags >> 16u) & 255u, reflection_setting(7u), reflection_setting(0u), lit);
++        let m = env_mix(kind, k);
++        if (m.x > 0.0) {
++            s.mirror = true;
++            s.shiny = true;
++            s.shine = vec3<f32>(1.0);
++            s.env_share = m.x;
++            s.env_head_on = m.y;
++        }
++    }
+     return s;
+ }
+ 
+@@ -708,6 +756,10 @@
+ // What the nearest surface seen through reflects (see `see_through_light`), and its distance in
+ // front of the camera (a; 0 where there is none).
+ var<private> see_through_shine: vec4<f32>;
++// (Local patch.) For the raster pass, of the surface `see_through_shine` is for: the shift of
++// what a crystal, ice or water shows of what is behind it (`refraction`), how much of that it
++// reflects instead (`reflection`), and how far it is. See `see_through_extra` in uber.wgsl.
++var<private> see_through_extra: vec4<f32> = vec4<f32>(0.0);
+ // What shades a light: what is seen through too for what the camera sees, only what is solid
+ // for the surfaces paths meet (each of their shadow rays met grass cards and particles, which
+ // doubled the time the light took).
+@@ -1019,6 +1071,10 @@
+ // Whether `surface` is to find where the surface was in the picture before: for what the
+ // camera sees, whose motion the upscalers are given, alone.
+ var<private> wants_before: bool = false;
++// (Local patch.) Whether `surface` is to find if it reflects for its pictures of a reflection
++// (see `env_kind`): for what the camera sees alone, the only surface whose reflections are
++// traced.
++var<private> wants_mirror: bool = false;
+ 
+ // What the last shadow ray met, if anything (any of what is in the way; the nearest where
+ // `nearest`).
+@@ -1107,6 +1163,14 @@
+ // else is seen through, smoke and spray, a little.
+ const ICE_HEAD_ON: f32 = 0.25;
+ const SEEN_THROUGH_HEAD_ON: f32 = 0.08;
++// (Local patch.) What crystals reflect head on, now with the sky and Fresnel-mixed (see
++// `reflection`), as glass does, so that what they bend shows (water and ice: `WATER_HEAD_ON`).
++const COPY_HEAD_ON: f32 = 0.08;
++// And what else is seen through (water mixed with what is under it by its alpha, glass): now as
++// strong as it is, not as its alpha lets it be (see `traced_light` in uber.wgsl), so as glass
++// and water do, where the old `SEEN_THROUGH_HEAD_ON` was cut by the alpha. (Smoke and spray, faced
++// to the camera, reflect this little: more came out milky.)
++const BLENDED_HEAD_ON: f32 = 0.04;
+ 
+ // The game puts a light where what gives it is, in it: a Luma's glow, a lamp's flame. What is
+ // within this distance of a light (in the game's units: Mario is some 150 tall) does not shade
+@@ -1118,6 +1182,10 @@
+ // A shiny surface's roughness, squared, and how far its reflections spread (radians).
+ const ROUGHNESS2: f32 = 0.09;
+ const GLOSS_ANGLE: f32 = 0.25;
++// (Local patch.) The same for what reflects for its pictures of a reflection (see `env_kind`):
++// polished, so sharper.
++const ENV_ROUGHNESS2: f32 = 0.01;
++const ENV_GLOSS_ANGLE: f32 = 0.06;
+ 
+ // The light the game's lights give surface `s` (by its first colour channel they light, see
+ // `chan_has_lights`), each one only where it reaches it, in `.diffuse`. (A shiny surface's
+@@ -1394,10 +1462,15 @@
+     let c = shoot(vec3<f32>(0.0), dir, select(t_max, h.t, h.found), RAY_FLAG_NONE, MASK_SEE_THROUGH, 0.0);
+     copies_only = false;
+     see_through_alpha = 0.5;
++    // (Local patch: what is behind a crystal, ice or water is seen bent, see `refraction`; and
++    // how much each reflects goes to the raster pass too, see `see_through_extra`.)
++    see_through_extra = vec4<f32>(0.0);
++    see_through_solid = false;
+     if (c.found) {
+-        reflection(c, dir, ICE_HEAD_ON);
++        refraction(c, dir);
++        reflection(c, dir, select(1u, 0u, see_through_solid));
+     } else if (h.found) {
+-        reflection(h, dir, SEEN_THROUGH_HEAD_ON);
++        reflection(h, dir, 2u);
+     }
+     if (!h.found) {
+         return vec4<f32>(0.0);
+@@ -1413,29 +1486,153 @@
+ // reflects `head_on` of the light coming straight at it: water, ice, glass, with the models over
+ // them (the game's own reflections there are of a picture, or of the models drawn again turned
+ // over, which are left out: see `mirrored` in renderer.rs). In the one direction, lit by the
+-// middle of each light: no noise, as the rest of it. Of what is around it, not the sky: the game
+-// gave water its colour by the sky already, and the sky added again washed it out, milky. Not on
+-// what the game's lights light, a character's dress drawn seen through: water and ice show a
+-// copy of the screen, or are not lit.
+-fn reflection(h: Hit, dir: vec3<f32>, head_on: f32) {
++// middle of each light: no noise, as the rest of it. Not on what the game's lights light, a
++// character's dress drawn seen through: water and ice show a copy of the screen, or are not lit.
++// (Local patch: and of the sky too, where it meets nothing. Added over the water's own colour
++// the sky washed it out, milky; the raster pass now takes as much of that away as is reflected,
++// `see_through_extra.z`, so that the sum is the Fresnel mix. What it reflects head on, by `sort`:
++// 0 a crystal (`COPY_HEAD_ON`), 1 water or ice (`WATER_HEAD_ON`), 2 what else is mixed with what is
++// behind it: water too where it is wide and not cut out, else glass, bubbles, smoke
++// (`BLENDED_HEAD_ON`); as strong as the settings say for that, or for the kind its textures say
++// (see `reflect_strength` in renderer.rs): less below 100%, toward a mirror past it.)
++fn reflection(h: Hit, dir: vec3<f32>, sort: u32) {
+     let s = surface(h.record, h.prim, h.bary, dir, h.t * trace.pixel_angle, false);
+     let r = reflect(dir, s.normal);
+     if (dot(r, s.face) <= 0.0 || ((rec.flags & 256u) == 0u && (rec.flags & 8u) != 0u)) {
+         return;
+     }
++    var f0 = BLENDED_HEAD_ON;
++    var setting = 5u;
++    if (sort == 0u) {
++        f0 = COPY_HEAD_ON;
++        setting = 4u;
++    } else if (sort == 1u || ((rec.flags & 1u) == 0u && s.size >= WATER_SIZE)) {
++        f0 = WATER_HEAD_ON;
++        setting = 2u;
++    }
++    var own = (rec.flags >> 16u) & 255u;
++    if (own == 255u) {
++        own = reflection_setting(setting);
++    }
++    let k = f32(own) / 100.0;
++    if (k <= 0.0) {
++        return;
++    }
+     let width = h.t * trace.pixel_angle;
+     let point = light_point;
+     light_point = vec2<f32>(0.5);
+     let back = shoot_off(s.lifted + s.face * ray_offset(s.position), r, 1e30, RAY_FLAG_NONE, MASK_SOLIDS, width, s.near);
++    var light = sky(r);
+     if (back.found) {
+-        // (Seen from the side its normal turns from, the light is reflected as if head on: a
+-        // cosine of 0 would make it a mirror.)
+-        let light = at_most(light_along(back, r, width + back.t * trace.pixel_angle, s.ambient), MOST_LIGHT);
+-        see_through_shine = vec4<f32>(reflectance(abs(dot(s.normal, -dir)), head_on) * light, min(-s.position.z, TRACED_FARTHEST));
++        light = light_along(back, r, width + back.t * trace.pixel_angle, s.ambient);
+     }
++    // (Seen from the side its normal turns from, the light is reflected as if head on: a
++    // cosine of 0 would make it a mirror.)
++    let cosine = abs(dot(s.normal, -dir));
++    var f = reflectance(cosine, f0) * min(k, 1.0);
++    if (k > 1.0) {
++        f = reflectance(cosine, mix(f0, 1.0, k - 1.0));
++    }
++    let depth = min(-s.position.z, TRACED_FARTHEST);
++    see_through_shine = vec4<f32>(f * at_most(light, MOST_LIGHT), depth);
++    see_through_extra = vec4<f32>(see_through_extra.xy, f, depth);
+     light_point = point;
+ }
+ 
++// (Local patch.) How crystal, ice and glass (`REFRACT_IOR`) and water (`WATER_IOR`: where the ray
++// finds no way out, a surface over what is under it) bend what is seen through them.
++const REFRACT_IOR: f32 = 1.5;
++const WATER_IOR: f32 = 1.33;
++// How far into a crystal a ray looks for its way out (the game's units: Mario is some 150 tall).
++const REFRACT_DEPTH: f32 = 4000.0;
++// The most a crystal or water moves what it shows, as a part of the picture's height.
++const REFRACT_MOST: f32 = 0.25;
++// What water and ice reflect head on (all of it toward the horizon): Mario, the characters and
++// everything round it, as clearly as the game's own reflections of them (the models it drew
++// again turned over under the water, which the path tracer leaves out). And what counts as water
++// for it: a surface whose triangles are this wide or more (the game's units: Mario is some 150
++// tall), where a crystal's are smaller.
++const WATER_HEAD_ON: f32 = 0.35;
++const WATER_SIZE: f32 = 250.0;
++// (Set by `refraction`: whether the surface it bent the way through is a crystal.)
++var<private> see_through_solid: bool = false;
++
++// (Local patch.) The place on the render target, in pixels as `camera_ray` counts them (a pixel's
++// centre at .5), that point `q` in front of the camera is seen at.
++fn pixel_of(q: vec3<f32>) -> vec2<f32> {
++    let d = q.xy / -q.z;
++    let ndc = vec2<f32>(d.x * trace.p0 - trace.p1, trace.p3 - d.y * trace.p2);
++    return (ndc + vec2<f32>(trace.jitter_x, trace.jitter_y) + 1.0) * 0.5 * vec2<f32>(trace.view_w, trace.view_h) + vec2<f32>(trace.view_x, trace.view_y);
++}
++
++// (Local patch.) What a surface that shows a copy of the screen (crystal, ice, water), met by the
++// pixel's ray `dir` at `c`, shows of what is behind it, bent as it bends it: where on the screen
++// that is, as a shift from where it is seen (`see_through_extra.xy`), which the raster pass moves
++// where it takes the copy from by (see `refract_copy` in uber.wgsl). The ray goes in at its
++// surface; meets what is inside (a Luma in a crystal), or goes out where it meets it again (the
++// back of a crystal; turned back in where it cannot); where it meets it nowhere, it is water, and
++// goes on to what is under it. No shift where the copy does not show what the ray met (something
++// in front of it, Mario before a crystal: the copy would show him), nor past the picture.
++fn refraction(c: Hit, dir: vec3<f32>) {
++    let s = surface(c.record, c.prim, c.bary, dir, c.t * trace.pixel_angle, false);
++    see_through_extra.w = min(-s.position.z, TRACED_FARTHEST);
++    var way = refract(dir, s.normal, 1.0 / REFRACT_IOR);
++    if (dot(way, s.face) >= 0.0) {
++        return;
++    }
++    var start = s.position - s.face * ray_offset(s.position);
++    copies_only = true;
++    let out = shoot(start, way, REFRACT_DEPTH, RAY_FLAG_NONE, MASK_SEE_THROUGH, 0.0);
++    copies_only = false;
++    // (A crystal: a way out, and small faces. A pool of ice, wide ones, with a way out or not.)
++    see_through_solid = out.found && s.size < WATER_SIZE;
++    if (!out.found) {
++        way = refract(dir, s.normal, 1.0 / WATER_IOR);
++        if (dot(way, s.face) >= 0.0) {
++            return;
++        }
++    }
++    var end = vec3<f32>(0.0);
++    let inside = shoot(start, way, select(1e30, out.t, out.found), RAY_FLAG_NONE, MASK_SOLIDS, 0.0);
++    if (inside.found) {
++        end = start + way * inside.t;
++    } else if (out.found) {
++        // (Its normal faces the ray, inside.)
++        let o = surface(out.record, out.prim, out.bary, way, 0.0, false);
++        var leave = refract(way, o.normal, REFRACT_IOR);
++        var side = -o.face;
++        if (dot(leave, leave) == 0.0) {
++            leave = reflect(way, o.normal);
++            side = o.face;
++        }
++        start = o.position + side * ray_offset(o.position);
++        way = leave;
++        let past = shoot(start, way, 1e30, RAY_FLAG_NONE, MASK_SOLIDS, 0.0);
++        end = start + way * select(1e5, past.t, past.found);
++    } else {
++        // (Water over nothing: the sky, far off.)
++        end = start + way * 1e5;
++    }
++    if (end.z > -1.0) {
++        return;
++    }
++    let far = length(end);
++    let blocked = shoot(vec3<f32>(0.0), end / far, far * 0.98, RAY_FLAG_NONE, MASK_SOLIDS, 0.0);
++    if (blocked.found) {
++        return;
++    }
++    let here = pixel_of(s.position);
++    var shift = pixel_of(end) - here;
++    let most = REFRACT_MOST * abs(trace.view_h);
++    let size = length(shift);
++    if (size > most) {
++        shift *= most / size;
++    }
++    // (Not past the picture's edge: as far as it.)
++    let to = clamp(here + shift, vec2<f32>(0.5), vec2<f32>(f32(trace.width), f32(trace.height)) - 0.5);
++    see_through_extra = vec4<f32>(to - here, see_through_extra.zw);
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // The sky.
+ // ---------------------------------------------------------------------------------------------
+@@ -1526,6 +1723,8 @@
+     }
+     textureStore(out_see_through, id.xy, layer);
+     textureStore(out_see_through, vec2<u32>(id.x + trace.width, id.y), see_through_shine);
++    // (Local patch: the third part, see `see_through_extra`.)
++    textureStore(out_see_through, vec2<u32>(id.x + 2u * trace.width, id.y), see_through_extra);
+     let at = id.y * trace.width + id.x;
+     if (!hit.found) {
+         met[at].record = NO_RECORD;
+@@ -1542,15 +1741,27 @@
+     }
+     let colored = (debug == 6u || guides) && (skip & 1024u) == 0u;
+     wants_before = true;
++    wants_mirror = true;
+     let s = surface(hit.record, hit.prim, hit.bary, dir, hit.t * trace.pixel_angle, colored);
++    wants_mirror = false;
+     wants_before = false;
+     // (No further than the pictures can say: see `TRACED_FARTHEST`.)
+     textureStore(out_guide, id.xy, vec4<f32>(s.normal, min(-s.position.z, TRACED_FARTHEST)));
+     if (guides) {
+-        let reflects = select(vec3<f32>(0.0), fresnel(dot(s.normal, -dir)) * s.shine, s.shiny);
+-        textureStore(out_albedo, id.xy, vec4<f32>(select(vec3<f32>(1.0), to_linear(s.color.rgb), colored), 1.0));
++        var reflects = select(vec3<f32>(0.0), fresnel(dot(s.normal, -dir)) * s.shine, s.shiny);
++        var albedo = select(vec3<f32>(1.0), to_linear(s.color.rgb), colored);
++        var roughness = select(1.0, sqrt(ROUGHNESS2), s.shiny);
++        // (Local patch.) As the raster pass puts it together for what reflects for its pictures
++        // of a reflection (see `traced_light` in uber.wgsl).
++        if (s.mirror) {
++            // (`surface` ran the stages last: see `plain_seen`.)
++            reflects = reflectance(dot(s.normal, -dir), s.env_head_on) * s.env_share * env_tint(s.env_kind, s.color.rgb);
++            albedo *= 1.0 - s.env_share * s.env_head_on;
++            roughness = sqrt(ENV_ROUGHNESS2);
++        }
++        textureStore(out_albedo, id.xy, vec4<f32>(albedo, 1.0));
+         textureStore(out_specular_albedo, id.xy, vec4<f32>(reflects, 1.0));
+-        textureStore(out_normal_roughness, id.xy, vec4<f32>(s.normal, select(1.0, sqrt(ROUGHNESS2), s.shiny)));
++        textureStore(out_normal_roughness, id.xy, vec4<f32>(s.normal, roughness));
+     }
+     // (Before anything else is shaded, which changes `rec`.)
+     let given = s.clockwise != turned();
+@@ -1665,7 +1876,9 @@
+     let debug = trace.flags & 15u;
+     let skip = trace.flags >> 8u;
+     let bary = unpack2x16unorm(hit.bary);
++    wants_mirror = true;
+     let s = surface(hit.record, hit.prim, bary, dir, 0.0, false);
++    wants_mirror = false;
+     let ambient = s.ambient;
+     let width = length(s.position) * trace.pixel_angle;
+     let around = vec3<f32>(vec3<u32>(hit.around, hit.around >> 10u, hit.around >> 20u) & vec3<u32>(1023u)) / 1023.0;
+@@ -1788,12 +2001,19 @@
+     var specular = vec3<f32>(0.0);
+     if (s.shiny && (skip & 4096u) == 0u) {
+         let r = reflect(dir, s.normal);
+-        let d = cone_dir(r, GLOSS_ANGLE, even_pair(id.xy, 7u));
++        var d = cone_dir(r, select(GLOSS_ANGLE, ENV_GLOSS_ANGLE, s.mirror), even_pair(id.xy, 7u));
++        // (Local patch.) What reflects for its pictures of a reflection gives up some of its drawn
++        // colour for it (see `traced_light` in uber.wgsl), so it always reflects something: where
++        // the game's rounded normal sends the ray under its flat triangle, it goes the other way.
++        if (s.mirror && dot(d, s.face) <= 0.0) {
++            d = d - 2.0 * dot(d, s.face) * s.face;
++        }
+         if (dot(d, s.face) > 0.0) {
+             let h = shoot_off(origin, d, 1e30, RAY_FLAG_NONE, MASK_SCENE, width, s.near);
+             light_point = vec2<f32>(rand(), rand());
+             if (h.found || !s.glass) {
+-                specular += fresnel(dot(s.normal, -dir)) * s.shine * at_most(light_along(h, d, width + h.t * trace.pixel_angle, ambient), MOST_LIGHT);
++                let f = select(fresnel(dot(s.normal, -dir)), reflectance(dot(s.normal, -dir), s.env_head_on), s.mirror);
++                specular += f * s.shine * at_most(light_along(h, d, width + h.t * trace.pixel_angle, ambient), MOST_LIGHT);
+             }
+         }
+     }
+--- a/crates/render/shaders/uber.wgsl
++++ b/crates/render/shaders/uber.wgsl
+@@ -372,6 +372,121 @@
+     return (ctrl & 2u) != 0u && (((ctrl >> 2u) & 15u) | ((ctrl >> 11u) & 15u)) != 0u;
+ }
+ 
++// ---- Local patch: traced reflections on env-mapped surfaces ---------------------------------
++// (Not upstream: the "Reflected Galaxy" mod. Its installer puts the original files back.)
++//
++// Whether texture coordinate `tci` is looked up by the direction the surface's normal faces (a
++// matrix texgen from the normal: J3D's environment mapping, the game's painted pictures of what
++// a surface reflects).
++fn env_coord(tci: u32) -> bool {
++    let info = sp_tginfo(tci);
++    return tci < sp_tgcount() && ((info >> 4u) & 7u) == 0u && ((info >> 7u) & 31u) == 1u;
++}
++
++// How the draw's colour takes such pictures in: 0 not at all; 2 from them alone (every texture
++// whose colour a TEV stage takes is one: coins, the grey crystals, star bits, chrome, metal
++// parts, pipes); 1 with other textures too (metal over a black base, stone with a highlight map
++// over it, a fruit's highlight, a lighting ramp over grass: how much these reflect is
++// `env_metal`'s).
++fn env_kind() -> u32 {
++    let stages = ((sp_genmode() >> 10u) & 15u) + 1u;
++    var env = false;
++    var plain = false;
++    for (var s = 0u; s < stages; s++) {
++        let order = (sp_order(s / 2u) >> (12u * (s & 1u))) & 0xFFFu;
++        if (((order >> 6u) & 1u) == 0u) {
++            continue;
++        }
++        let cenv = sp_cenv(s);
++        var takes = false;
++        for (var k = 0u; k < 4u; k++) {
++            let input = (cenv >> (4u * k)) & 15u;
++            takes = takes || input == 8u || input == 9u;
++        }
++        if (!takes) {
++            continue;
++        }
++        if (env_coord((order >> 3u) & 7u)) {
++            env = true;
++        } else {
++            plain = true;
++        }
++    }
++    return select(0u, select(2u, 1u, plain), env);
++}
++
++// Of the other textures the stages took the colour of as they ran last (see `tev_stage`): whether
++// there were any, and whether all were small dark swatches of one colour. The game makes metal so,
++// its picture of a reflection over `BlackBody` (8x8, near black), its colour all the picture's
++// and the registers'; fruit, stone and painted metal have pictures of their own under it.
++var<private> plain_seen: bool = false;
++var<private> plain_dark: bool = true;
++// (The largest side, in texels, and the brightest a swatch so is: `BlackBody` is 8x8 at most 28 of
++// 255, or 16x16 at most 49 on Koopa Jr.'s statues; the next darkest small one, 60, is not metal.)
++const ENV_SWATCH: f32 = 16.0;
++const ENV_BLACK: f32 = 0.21;
++
++// How much of the light coming straight at it a surface that reflects fully reflects, traced; and
++// so how much of the colour the game draws for it (its picture of a reflection) the reflection
++// takes the place of. (More at a glancing angle: see `reflectance` in pathtrace.wgsl.)
++const ENV_HEAD_ON: f32 = 0.85;
++// What the rest with such pictures reflects, of that (fruit, stone, characters, painted metal):
++// a gloss, untinted, as a polished surface that is not metal gives back the light as it comes.
++// Their picture is a highlight over a picture of their own, which they keep. (0 leaves them as the
++// path tracer drew them before the patch.)
++const ENV_SHEEN: f32 = 0.12;
++
++// Whether a surface of kind `kind` (see `env_kind`), its stages just run, reflects as metal does:
++// fully, tinted by its colour.
++fn env_metal(kind: u32) -> bool {
++    return kind == 2u || (kind == 1u && plain_seen && plain_dark);
++}
++
++// How much such a surface reflects, 0-1.
++fn env_share(kind: u32) -> f32 {
++    return select(ENV_SHEEN, 1.0, env_metal(kind));
++}
++
++// How strong reflections are on a draw (the settings', see `sb4_settings::REFLECTIONS`), 0-2: 1
++// as above, 0 none, 2 as a mirror. Its textures' kind's, `own` (in percent; 255 where its
++// textures say nothing: see `reflect_strength` in renderer.rs); else metal's (`metal`) for metal;
++// else characters' (`characters`) for what the game's lights light; else as it is. (Its stages
++// just run, for `env_metal`.)
++fn env_strength(kind: u32, own: u32, metal: u32, characters: u32, lit: bool) -> f32 {
++    if (own != 255u) {
++        return f32(own) / 100.0;
++    }
++    if (env_metal(kind)) {
++        return f32(metal) / 100.0;
++    }
++    if (lit) {
++        return f32(characters) / 100.0;
++    }
++    return 1.0;
++}
++
++// How much of its drawn colour a surface of kind `kind` gives up for what it reflects (x), and
++// what it reflects head on (y), at strength `k`: below 1 as much less as it says; past it,
++// toward all of it, a mirror's (what has no pictures of reflections of its own reflects then too).
++fn env_mix(kind: u32, k: f32) -> vec2<f32> {
++    let base = select(0.0, env_share(kind), kind != 0u);
++    if (k <= 1.0) {
++        return vec2<f32>(base * k, ENV_HEAD_ON);
++    }
++    return vec2<f32>(mix(base, 1.0, k - 1.0), mix(ENV_HEAD_ON, 1.0, k - 1.0));
++}
++
++// The colour such a surface tints what it reflects with, from its own colour `c` (0-1): for metal
++// its hue (gold for a coin; white where it is too dark to have one), else white.
++fn env_tint(kind: u32, c: vec3<f32>) -> vec3<f32> {
++    if (!env_metal(kind)) {
++        return vec3<f32>(1.0);
++    }
++    let bright = max(c.r, max(c.g, c.b));
++    return mix(vec3<f32>(1.0), c / max(bright, 1e-3), smoothstep(0.05, 0.3, bright));
++}
++// ---- End of local patch ---------------------------------------------------------------------
++
+ fn sp_chan(k: u32) -> u32 {
+     if (spec_generic != 0u) {
+         return xr(0x0Eu + k);
+@@ -1716,7 +1831,8 @@
+     let s = shade_untested(in);
+     let alpha = s.color.a * 255.0;
+     let covered = cutout_coverage(alpha, length(vec2<f32>(dpdx(alpha), dpdy(alpha))));
+-    let n = pc.samples;
++    // (Local patch: the count is the low byte; the reflections' strengths are above it.)
++    let n = pc.samples & 255u;
+     let count = u32(round(covered * f32(n)));
+     if (count == 0u) {
+         discard;
+@@ -1807,7 +1923,9 @@
+ // Colour and depth after the alpha test.
+ fn shade(in: Varyings) -> Shaded {
+     let s = shade_untested(in);
+-    let a = i32(round(s.color.a * 255.0));
++    // (Local patch: the alpha the stages gave, where `traced_light` raised it to blend a
++    // reflection in.)
++    let a = select(i32(round(s.color.a * 255.0)), tested_alpha, tested_alpha >= 0);
+     let at = alpha_test_word();
+     let pass0 = alpha_compare((at >> 16u) & 7u, a, i32(at & 255u));
+     let pass1 = alpha_compare((at >> 19u) & 7u, a, i32((at >> 8u) & 255u));
+@@ -1957,6 +2075,15 @@
+         }
+         last_tex = vec4<i32>(round(t * 255.0));
+         tex = swap(last_tex, (aenv >> 2u) & 3u);
++        // (Local patch: see `plain_seen`. The game's size, not the HD pack's.)
++        if (!env_coord(tci)) {
++            let ins = vec4<u32>((cenv >> 12u) & 15u, (cenv >> 8u) & 15u, (cenv >> 4u) & 15u, cenv & 15u);
++            if (any(ins == vec4<u32>(8u)) || any(ins == vec4<u32>(9u))) {
++                let size = map_size(map);
++                plain_seen = true;
++                plain_dark = plain_dark && max(size.x, size.y) <= ENV_SWATCH && max(t.r, max(t.g, t.b)) < ENV_BLACK;
++            }
++        }
+     }
+     var ras = vec4<i32>(0);
+     let chan = (order >> 7u) & 7u;
+@@ -2005,6 +2132,9 @@
+     tevcoord = vec2<i32>(0);
+     bump = 0;
+     hdr_gain = vec3<f32>(1.0);
++    // (Local patch: see `plain_seen`.)
++    plain_seen = false;
++    plain_dark = true;
+ 
+     c0 = vec4<i32>(round(clamp(color0, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+     c1 = vec4<i32>(round(clamp(color1, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+@@ -2112,6 +2242,64 @@
+ }
+ 
+ //#if !PATHTRACE
++// The pixel of the pictures of the light traced that are this pixel's (x, y), and how far in front
++// of the camera the surface it shows is (z), as `traced_light` takes them.
++fn traced_where(in: Varyings) -> vec3<f32> {
++    var at = vec2<i32>(in.position.xy);
++    var far = in.here.z;
++    if ((pc.motion & 32u) != 0u) {
++        // (Bit 5: the light is that of the picture before, which this one goes on from: it is
++        // taken where the surface was then.)
++        let was = in.before.xy / max(abs(in.before.z), 1e-6) * sign(in.before.z);
++        let is = in.here.xy / max(abs(in.here.z), 1e-6) * sign(in.here.z);
++        at = vec2<i32>(floor(in.position.xy + (was - is) * vec2<f32>(bitcast<f32>(pc.view_x), bitcast<f32>(pc.view_y))));
++        at = clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(traced_diffuse)) - 1);
++        far = in.before.z;
++    }
++    return vec3<f32>(vec2<f32>(at), min(far, TRACED_FARTHEST));
++}
++
++// (Local patch.) Water, ice, crystals and glass: what the path tracer gives the nearest surface
++// seen through at pixel `place` (see `see_through_extra` in pathtrace.wgsl), in the third part of
++// the pictures of what is seen through, if it is this one (as far in front of the camera, `far`):
++// x, y the shift in pixels of where a surface that shows a copy of the screen takes it from (what
++// is behind it, bent as glass or water bends it); z how much it reflects (Fresnel), of what is
++// behind it. Else none.
++fn see_through_extra(place: vec2<i32>, far: f32) -> vec4<f32> {
++    let across = textureDimensions(traced_see_through).x / 3u;
++    if (across < textureDimensions(traced_diffuse).x) {
++        return vec4<f32>(0.0);
++    }
++    let extra = textureLoad(traced_see_through, place + vec2<i32>(2 * i32(across), 0), 0);
++    if (extra.a > 0.0 && abs(extra.a - far) <= far * 0.03 + 0.5) {
++        return extra;
++    }
++    return vec4<f32>(0.0);
++}
++
++// (Local patch.) Where a surface that shows a copy of the screen (crystal, ice, water: bit 22)
++// takes it from: moved by the shift the path tracer found for it (see `see_through_extra`), in
++// each coordinate made from the position (the copy's, which follows the screen), by how much
++// it changes from pixel to pixel. The game's own wobble on top of that stays.
++fn refract_copy(in: Varyings) {
++    let where_ = traced_where(in);
++    let shift = see_through_extra(vec2<i32>(where_.xy), where_.z).xy;
++    if (all(shift == vec2<f32>(0.0))) {
++        return;
++    }
++    let count = sp_tgcount();
++    for (var i = 0u; i < 8u; i++) {
++        let info = sp_tginfo(i);
++        if (i < count && ((info >> 4u) & 7u) == 0u && ((info >> 7u) & 31u) == 0u) {
++            st[i] += ddx[i] * shift.x + ddy[i] * shift.y;
++        }
++    }
++}
++
++// (Local patch.) The alpha the draw's alpha test is to take, where `traced_light` gave the pixel
++// another (to blend a reflection in as fully as it is): -1 where it did not.
++var<private> tested_alpha: i32 = -1;
++
+ // Path tracing: the surface's colour `a` as the console lights it, times the part of the light
+ // there would be in the open that reaches it, as traced (see `cs_direct`), plus what it reflects.
+ // The colour of a surface the game does not light is its light (baked into it), all of it
+@@ -2132,18 +2320,10 @@
+     // sky, with no light at all: its edge came out with specks and dark or bright steps. So the
+     // light says how far away its surface is, and where that is not this one, the nearest to it of
+     // the pixels round it is taken; with none like it, the surface is lit as in the open.
+-    var at = vec2<i32>(in.position.xy);
+-    var far = in.here.z;
+-    if ((pc.motion & 32u) != 0u) {
+-        // (Bit 5: the light is that of the picture before, which this one goes on from: it is
+-        // taken where the surface was then.)
+-        let was = in.before.xy / max(abs(in.before.z), 1e-6) * sign(in.before.z);
+-        let is = in.here.xy / max(abs(in.here.z), 1e-6) * sign(in.here.z);
+-        at = vec2<i32>(floor(in.position.xy + (was - is) * vec2<f32>(bitcast<f32>(pc.view_x), bitcast<f32>(pc.view_y))));
+-        at = clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(traced_diffuse)) - 1);
+-        far = in.before.z;
+-    }
+-    far = min(far, TRACED_FARTHEST);
++    // (Where: see `traced_where`.)
++    let where_ = traced_where(in);
++    var at = vec2<i32>(where_.xy);
++    let far = where_.z;
+     let place = at;
+     var light = textureLoad(traced_diffuse, at, 0);
+     let give = far * 0.01 + 2.0 * min(traced_slope, far * 0.1) + 0.5;
+@@ -2183,7 +2363,8 @@
+         // And what it reflects, if it is the surface that does (as far in front of the camera),
+         // as much as its alpha lets it cover what is behind (as smoke does: divided by the
+         // alpha, faint water and spray came out milky).
+-        let across = textureDimensions(traced_see_through).x / 2u;
++        // (Local patch: a third part now, see `see_through_extra`.)
++        let across = textureDimensions(traced_see_through).x / 3u;
+         if (across >= textureDimensions(traced_diffuse).x) {
+             let shine = textureLoad(traced_see_through, place + vec2<i32>(i32(across), 0), 0);
+             if (shine.a > 0.0 && abs(shine.a - far) <= far * 0.03 + 0.5) {
+@@ -2196,11 +2377,54 @@
+         // (What glows is not shaded: lava under a bridge went dark.)
+         diffuse = mix(diffuse, max(diffuse, vec3<f32>(1.0)), glows_by_color(lit));
+     }
++    // (Local patch.) What reflects what is around it, traced, in place of its pictures of
++    // reflections (see `env_kind`): as much less of the colour it is drawn with as it reflects,
++    // and the reflection (traced as a mirror's, see `cs_bounce`) as much, tinted as `env_tint`
++    // says. How much: all of it for metal (coins, chrome, metal over a black base), a gloss for
++    // the rest (`env_share`; the stages' last run, above or before this, saw its textures). (Not
++    // where it is seen through: that has reflections of its own, below.)
++    // How strong, the settings say (see `env_strength`): the draw's own, metal's and characters'
++    // in the bits of `samples` above its count (see `reflect_word` in renderer.rs).
++    let seen_through = (pc.native_lod & 0x100000u) != 0u;
++    if (!seen_through) {
++        let kind = env_kind();
++        let k = env_strength(kind, (pc.samples >> 8u) & 255u, (pc.samples >> 16u) & 255u, pc.samples >> 24u, lit0 || lit1);
++        let m = env_mix(kind, k);
++        if (m.x > 0.0) {
++            diffuse *= 1.0 - m.x * m.y;
++            specular *= m.x * env_tint(kind, lit);
++        }
++    }
++    // (Local patch.) Water, ice, crystals, glass: how much of what is behind it it reflects instead
++    // (Fresnel: more at a glancing angle), the reflection being given above.
++    var reflects = 0.0;
++    if (seen_through) {
++        reflects = see_through_extra(place, far).z;
++    }
++    let mixed = ((pc.native_lod >> 17u) & 3u) == 2u;
++    if (reflects > 0.0 && !mixed) {
++        // Drawn over what is behind (a copy of the screen, all of it: a crystal).
++        diffuse *= 1.0 - reflects;
++    }
+     let own = to_linear(vec3<f32>(b.rgb) / 255.0);
+-    let signal = to_signal(own + max(lit - own, vec3<f32>(0.0)) * diffuse + specular);
++    var signal = to_signal(own + max(lit - own, vec3<f32>(0.0)) * diffuse + specular);
++    var alpha = a.a;
++    if (reflects > 0.0 && mixed && a.a > 0) {
++        // Mixed with what is behind by its alpha: a reflection as strong as it is, not as its
++        // alpha lets it be (faint water reflects the sky as well as deep water does). What is
++        // seen through it, itself and what is behind it, gives up as much: the alpha is raised
++        // to cover it, and the colour mixed so that the sum comes out so.
++        let a0 = f32(a.a) / 255.0;
++        let f = reflects * min(a0 * 8.0, 1.0);
++        let a1 = a0 + f * (1.0 - a0);
++        let base = to_signal(own + max(lit - own, vec3<f32>(0.0)) * diffuse);
++        signal = (specular + (1.0 - f) * a0 * base) / a1;
++        alpha = i32(round(a1 * 255.0));
++        tested_alpha = a.a;
++    }
+     // What is over white stays with an HDR target, as a framebuffer copy's does (see `outputs`).
+     hdr_gain = max(signal, vec3<f32>(1.0));
+-    return vec4<i32>(vec3<i32>(round(min(signal, vec3<f32>(1.0)) * 255.0)), a.a);
++    return vec4<i32>(vec3<i32>(round(min(signal, vec3<f32>(1.0)) * 255.0)), alpha);
+ }
+ 
+ // How a sky's cloud layer changes from pixel to pixel, as if its dome were round and not made of flat
+@@ -2256,6 +2480,10 @@
+         as_if_round(in, round, made[round]);
+     }
+ 
++    // (Local patch: a crystal, ice or water bends what it shows of what is behind it.)
++    if (traced && (pc.native_lod & 0x400000u) != 0u) {
++        refract_copy(in);
++    }
+     var result = tev_combine(in.color0, in.color1);
+     if (traced) {
+         result = traced_light(in, result);
+--- a/crates/render/src/lib.rs
++++ b/crates/render/src/lib.rs
+@@ -21,6 +21,8 @@
+ #[cfg(windows)]
+ mod placement;
+ pub mod prompts;
++// (Local patch: what the path tracer's reflections take each draw for.)
++mod reflect_kinds;
+ mod renderer;
+ mod room;
+ mod settings_menu;
+--- /dev/null
++++ b/crates/render/src/reflect_kinds.rs
+@@ -0,0 +1,78 @@
++//! (Local patch, not upstream.) What the path tracer's reflections take a draw for, by the game's
++//! textures it shows (see `TextureUpload::key`): coins, fruit, mud, crystals, glass, star bits.
++//! Their strengths are the settings' (`sb4_settings::REFLECTIONS`), in the order of
++//! `GraphicsSettings::reflections`; what none of these textures shows is taken for metal,
++//! a character or the rest by the shaders (see `env_strength` in uber.wgsl).
++
++/// The setting (an index into `GraphicsSettings::reflections`) of each kind in [`TEXTURES`]
++/// (0: none): mud, glass, crystals, fruit, star bits, coins. Where a draw shows textures of
++/// several, the highest kind wins.
++pub(crate) const SETTING: [usize; 7] = [usize::MAX, 3, 5, 4, 1, 6, 8];
++
++/// The kind of the game's texture known by `key` (0: none of them).
++pub(crate) fn kind_of(key: u64) -> u8 {
++    TEXTURES.binary_search_by_key(&key, |&(k, _)| k).map_or(0, |i| TEXTURES[i].1)
++}
++
++// Generated by the local patch's `reflectgen` from the game's models: textures used only by
++// one reflection category, by sb4_hd::texture_key. Sorted by key. Do not edit by hand.
++pub(crate) static TEXTURES: [(u64, u8); 58] = [
++    (0x00277252d3acd38f, 4), // fruits Balloon_Hilight (BalloonFruit.arc:BalloonFruitMat_v)
++    (0x060278b22895c4f5, 4), // fruits FruitHilight (YoshiFruit.arc:YoshiFruitBody_v)
++    (0x0b95db3ff733e6b1, 6), // coins Env5 (PurpleCoin.arc:lambert3_v)
++    (0x0f93cec1b9a50cc2, 4), // fruits YoshiFruit (YoshiFruitBig.arc:YoshiFruitBody_v)
++    (0x161ee7323ca514af, 4), // fruits Body02 (CocoNut.arc:CocoNutMat_v)
++    (0x18bbb2432013d609, 4), // fruits StemLeaf (YoshiFruitStemBig.arc:MtYoshiFruitStemBig_v)
++    (0x21f70271dfaf97f5, 5), // star bits MiniStarPieceCluster (MiniStarPieceMine.arc:a_InnerMat_v)
++    (0x26af3782b80e5ce5, 2), // glass KoopaJrRobotEnv2 (KoopaJrRobotPod.arc:KoopaJrRobotGlass_v)
++    (0x27cd830168aec11c, 4), // fruits WatermelonHiLight (Watermelon.arc:WaterMelonMat_v)
++    (0x27f18623f752f138, 2), // glass YoshiEggCapsuleCageRefLight (YoshiEggCapsuleCage.arc:CrystalFaceMat)
++    (0x3ba53b8bbcf08fca, 2), // glass Lens (WarpPod.arc:LensMat)
++    (0x3ccf75e7a11eb265, 2), // glass PeachBubbleCageEnv (PeachBubbleCage.arc:PeachBubbleCageMat)
++    (0x4745728b3ade8ec9, 1), // mud Marsh00 (BendSwanpPlanet.arc:MudArea_v)
++    (0x492cdbcf278cd848, 3), // crystals Water_chrome0s (CrystalCageOpa.arc:RockCageCrystal_v)
++    (0x4cb3f13e4040d098, 4), // fruits BalloonFruit_02 (BalloonFruit.arc:BalloonFruitMat_v)
++    (0x50f9ab79a3ed801c, 4), // fruits YoshiFruit (YoshiFruit.arc:YoshiFruitBody_v)
++    (0x55446ba202c78d6d, 4), // fruits Leaf (BalloonFruit.arc:BalloonStemMat_v)
++    (0x55f4f2f76a864a0f, 4), // fruits LightFruitEnv (LightFruit.arc:LightFruitMat_v)
++    (0x568b46f3bc226a51, 5), // star bits StarPieceClusterInner (MiniStarPieceMine.arc:BackFaceMat_v)
++    (0x6c1a50b91542ea55, 3), // crystals IndBendCrystal (CrystalCageL.arc:IndTex)
++    (0x72b0a1f85ffc1b10, 4), // fruits DashFruit03 (DashFruit.arc:DashFruitBody_v)
++    (0x75341e83f3f0c278, 2), // glass mado (DemoAstroPlanet.arc:glass_v_x)
++    (0x75fdab3d425d2d6e, 4), // fruits FruitHilight (YoshiFruitBig.arc:YoshiFruitBody_v)
++    (0x76c95c5e9d817e05, 3), // crystals Crystal01_64 (DustCrystal.arc:Crystal01_v)
++    (0x7c4ebdd98704878a, 4), // fruits Leaf (YoshiFruit.arc:YoshiFruitLeaf_v)
++    (0x7c7013c221e587ab, 2), // glass WaterBazookaCapsule_env (KoopaJrCastleCapsule.arc:KoopaJrCastleGlassCrack_v)
++    (0x81fede20b67a5ffc, 2), // glass Highlight02 (BossBussunPlanet.arc:Glass01Dark_v)
++    (0x8f5ef068167fa986, 2), // glass LifeBubble_Env (ItemBubble.arc:LifeBubble_Mat)
++    (0x9544b6bdf1bc73b3, 1), // mud B_Numa3 (AsteroidBlockPlanet.arc:Marsh_v)
++    (0x9552c41266d94a90, 2), // glass PeachBubbleCage (PeachBubbleCage.arc:PeachBubbleCageMat)
++    (0x9b5ae2f95d476379, 2), // glass AirBubbleGenerator (AirBubbleGenerator.arc:AirBubbleGenerator_Mat_v)
++    (0x9ca7e151f79c3262, 4), // fruits DashFruitLeef (DashFruit.arc:FlowerMat_v)
++    (0x9d9e594184f9e30a, 1), // mud PeanutMud (CylinderLiftMovePlanet.arc:lambert7_v)
++    (0xa00542a798b0c735, 5), // star bits HighLight (StarPieceClusterRock.arc:StarPieceClusterMat_v(3))
++    (0xa8bd54fded41c94a, 4), // fruits BalloonFruit (BalloonFruit.arc:BalloonFruitMat_v)
++    (0xb05229cf69e39ac4, 3), // crystals EnvSpace01 (DustIceCrystal.arc:IceCrystal_v)
++    (0xb3d9f432ea10b8a9, 1), // mud IndMud01_32 (MiniGoroRockGalaxy.arc:Mud01_v)
++    (0xb49729e986e03a8e, 2), // glass Lens (BossJugem.arc:jugem_joint:lens_tex_v)
++    (0xb50434ded01dd5e0, 2), // glass ScoreAttackManEnv (ScoreAttackMan.arc:ScoreAttackManGlass_v)
++    (0xb6cd192736672713, 4), // fruits Leaf (YoshiFruitBig.arc:YoshiFruitLeaf_v)
++    (0xb7714fc8f50ad67b, 2), // glass Z_ten (ClipCutRoadPlanet.arc:GhostTownGlassA_v)
++    (0xba27536f401d7896, 1), // mud IndBend_LiquidSS (CylinderLiftMovePlanet.arc:lambert7_v)
++    (0xbd42933ef002f76c, 4), // fruits YoshiFruitStem (YoshiFruitStem.arc:FlowerMat)
++    (0xbeae63d7afa2153b, 2), // glass Bubble01_64 (MiniUnderGroundDangeonGalaxy.arc:Bubble01_v)
++    (0xd1e21c5d8b55463b, 6), // coins Env2 (Coin.arc:lambert3_v)
++    (0xd63456d64b167169, 5), // star bits HighLight3 (KinopioGoodsStarPiece.arc:StarPiece1_v)
++    (0xda659ab8358101fc, 4), // fruits WatermelonS (Watermelon.arc:WaterMelonMat_v)
++    (0xe36cc8c6a4debbce, 6), // coins Env3 (QuestionCoin.arc:lambert10_v)
++    (0xe59e66a58388a68e, 1), // mud ZeldaMud (AsteroidBlockPlanet.arc:Marsh_v)
++    (0xe76343eef68e81d9, 4), // fruits DashFruitLeef (DashFruitStem.arc:FlowerMat)
++    (0xeee9ff6273ab4ddc, 6), // coins Color2 (QuestionCoin.arc:lambert10_v)
++    (0xf0e30c84eddecfca, 1), // mud PeanutMudHiLight (CylinderLiftMovePlanet.arc:lambert7_v)
++    (0xf278eaefe43a6feb, 2), // glass GlassLeaf05 (BossBussunPlanet.arc:Glass01Dark_v)
++    (0xf596b626058091c1, 2), // glass Highlight01 (BossBussunPlanet.arc:Glass01_v)
++    (0xf9c64cc05c7c8d9c, 1), // mud Mud01_32 (MiniGoroRockGalaxy.arc:Mud01_v)
++    (0xfa46761af6c95af6, 2), // glass LifeBubble_Env (AirBubble.arc:LifeBubble_Mat)
++    (0xfc268b4a50caf16f, 4), // fruits LightCandy (LightFruit.arc:LightFruitMat_v)
++    (0xfd6ee45afab00e6c, 2), // glass PowerUpLifeHilight (PowerUpLife.arc:Glass)
++];
+--- a/crates/render/src/renderer.rs
++++ b/crates/render/src/renderer.rs
+@@ -519,6 +519,9 @@
+     /// Denoise with DLSS Ray Reconstruction where it can (an NVIDIA card, its kit there, DLSS the
+     /// upscaler); else, or off, with the game's own denoiser.
+     pub ray_reconstruction: bool,
++    /// (Local patch.) How strong the reflections are on each kind of thing, in percent (see
++    /// `sb4_settings::REFLECTIONS`).
++    pub reflections: [u8; 9],
+ }
+ 
+ impl Default for PathTracing {
+@@ -530,7 +533,12 @@
+ impl PathTracing {
+     /// As the graphics settings have it.
+     pub fn of(graphics: &sb4_settings::GraphicsSettings) -> PathTracing {
+-        PathTracing { on: graphics.path_tracing, bounces: graphics.path_tracing_bounces, ray_reconstruction: graphics.ray_reconstruction }
++        PathTracing {
++            on: graphics.path_tracing,
++            bounces: graphics.path_tracing_bounces,
++            ray_reconstruction: graphics.ray_reconstruction,
++            reflections: graphics.reflections(),
++        }
+     }
+ }
+ 
+@@ -1768,6 +1776,9 @@
+     /// The textures that are framebuffer copies (until a texture of the game's takes the id).
+     copies: FastSet<u64>,
+     textures: FastMap<u64, Image>,
++    /// (Local patch.) What the path tracer's reflections take the draws of the game's textures
++    /// that say for (see `reflect_kinds`), by texture id; the rest say nothing.
++    reflect_kinds: FastMap<u64, u8>,
+     /// Textures with mip levels painted to change with distance, and in which channels.
+     painted_mips: FastMap<u64, PaintedMips>,
+     /// How many levels each of those textures has: its HD copy must have a copy of each.
+@@ -2880,6 +2891,7 @@
+             samplers: FastMap::default(),
+             copies: FastSet::default(),
+             textures: FastMap::default(),
++            reflect_kinds: FastMap::default(),
+             painted_mips: FastMap::default(),
+             painted_levels: FastMap::default(),
+             heap: Heap::default(),
+@@ -4007,6 +4019,15 @@
+         // What goes into the staging buffer, copied all together once the commands are recorded.
+         let mut copies: Vec<(usize, &[u8])> = Vec::new();
+         for up in &frame.uploads {
++            // (Local patch: see `reflect_kinds`.)
++            match up.key.map(crate::reflect_kinds::kind_of) {
++                Some(kind) if kind != 0 => {
++                    self.reflect_kinds.insert(up.id, kind);
++                }
++                _ => {
++                    self.reflect_kinds.remove(&up.id);
++                }
++            }
+             copies.push((offset, &up.rgba));
+             let extent = vk::Extent2D { width: up.width.max(1), height: up.height.max(1) };
+             let image = self.gpu.create_image(
+@@ -4495,6 +4516,26 @@
+         }
+     }
+ 
++    /// (Local patch.) How strong the path-traced reflections are on a draw, in percent, as the
++    /// game's textures it shows say (coins, fruit, mud, crystals, glass, star bits: see
++    /// `reflect_kinds`), the highest kind of them; 255 where none says (the shaders take it for
++    /// metal, a character or the rest themselves: see `env_strength` in uber.wgsl).
++    fn reflect_strength(&self, draw: &Draw) -> u32 {
++        let kind = draw.textures.iter().filter(|t| t.id != 0).filter_map(|t| self.reflect_kinds.get(&t.id)).copied().max().unwrap_or(0);
++        match crate::reflect_kinds::SETTING.get(kind as usize) {
++            Some(&setting) if kind != 0 => u32::from(self.settings.path_tracing.reflections[setting]),
++            _ => 255,
++        }
++    }
++
++    /// (Local patch.) The strengths the raster pass takes for every draw, after the draw's own
++    /// (see `reflect_strength`): metal's and characters', in the bits of the draw's `samples`
++    /// word above its count (see `env_strength` in uber.wgsl).
++    fn reflect_word(&self, draw: &Draw) -> u32 {
++        let r = self.settings.path_tracing.reflections;
++        self.reflect_strength(draw) << 8 | u32::from(r[7]) << 16 | u32::from(r[0]) << 24
++    }
++
+     /// With an upscaler on: the draws' register blocks in the picture shown before, for the next
+     /// frame drawn, a command each (their words follow the frame's own in the extra words given
+     /// with it); `None`, or `reset`, where they are not known and the upscaler is to forget the
+@@ -4767,6 +4808,7 @@
+                 self.hd_pending.remove(id);
+                 self.unshow_hd(*id);
+                 self.copies.remove(id);
++                self.reflect_kinds.remove(id);
+                 self.painted_mips.remove(id);
+                 self.painted_levels.remove(id);
+             }
+@@ -6970,6 +7012,7 @@
+                     guides: reconstruct,
+                     // (While pictures are drawn by it that are not traced: frames between come.)
+                     between: std::mem::take(&mut self.light_drawn_again) && reconstruct,
++                    reflections: self.settings.path_tracing.reflections,
+                 };
+                 let extent = self.efb_extent();
+                 let Some(tracer) = self.tracer.as_mut() else { return Vec::new() };
+@@ -7237,6 +7280,9 @@
+             if draw.geometry == 0 && tested && !lit {
+                 flags |= trace::NOT_BY_ITSELF;
+             }
++            // (Local patch: bits 16-23, how strong its reflections are, as its textures say; see
++            // `reflect_strength`.)
++            flags |= self.reflect_strength(draw) << 16;
+             if let Some(was) = before.and_then(|b| b.get(i)) {
+                 record_blocks.prev_matrices = was.matrices;
+                 record_blocks.prev_xf_regs = was.xf_regs;
+@@ -7789,7 +7835,8 @@
+                 | self.upscale_take_back() << 24,
+             native_x: native_x.max(1.0).to_bits(),
+             native_y: down.max(1.0).to_bits(),
+-            samples: self.samples.as_raw(),
++            // (Local patch: and above the count, the reflections' strengths: see `reflect_word`.)
++            samples: self.samples.as_raw() | self.reflect_word(draw),
+             pixel_x: (native_x / across).to_bits(),
+             out_scale,
+             hdr_units: bound.hdr_units,
+--- a/crates/render/src/room.rs
++++ b/crates/render/src/room.rs
+@@ -1276,7 +1276,7 @@
+     }
+ 
+     fn upload(width: u32, height: u32, levels: u32, rgba: Vec<u8>) -> sb4_gx::frame::TextureUpload {
+-        sb4_gx::frame::TextureUpload { id: 7, width, height, levels, painted_mips: Default::default(), rgba, hd: None }
++        sb4_gx::frame::TextureUpload { id: 7, width, height, levels, painted_mips: Default::default(), rgba, hd: None, key: None }
+     }
+ 
+     #[test]
+--- a/crates/render/src/trace.rs
++++ b/crates/render/src/trace.rs
+@@ -202,6 +202,9 @@
+     glow_record: u32,
+     rate: u32,
+     phase: u32,
++    /// (Local patch.) [`Options::reflections`], a byte each, four to a word. (120 bytes in all:
++    /// within the 128 of push constants every device has.)
++    reflections: [u32; 3],
+ }
+ 
+ /// What the denoiser's passes are told (denoise.wgsl's `Denoise`).
+@@ -307,6 +310,9 @@
+     /// Reconstruction's, the last it made moved on, are as drawn where that had nothing, at the
+     /// edges of what moved and what came into sight: as traced, the light there was speckled.)
+     pub between: bool,
++    /// (Local patch.) How strong the reflections are on each kind of thing, in percent (see
++    /// `sb4_settings::REFLECTIONS`): pathtrace.wgsl's `trace.reflections`.
++    pub reflections: [u8; 9],
+ }
+ 
+ /// A buffer in the graphics card's memory, with its address.
+@@ -921,7 +927,9 @@
+         }
+         (self.last, self.shown, self.between) = (false, false, false);
+         let met = Buffer::new(gpu, u64::from(extent.width.max(1)) * u64::from(extent.height.max(1)) * 16, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+-        let see_through = self.image(gpu, alloc, vk::Extent2D { width: extent.width * 2, ..extent })?;
++        // (Local patch: a third part, where a surface seen through bends what is behind it and
++        // how much it reflects: see pathtrace.wgsl's `see_through_extra`.)
++        let see_through = self.image(gpu, alloc, vk::Extent2D { width: extent.width * 3, ..extent })?;
+         let mut make = |t: &mut Self| t.image(gpu, alloc, extent);
+         let targets = Targets {
+             extent,
+@@ -1280,6 +1288,7 @@
+             glow_record: scene.parts[..GLOWS].iter().sum(),
+             rate: options.rate,
+             phase: if options.rate > 1 { PHASES[(self.frame % 4) as usize] } else { 0 },
++            reflections: std::array::from_fn(|w| (0..4).fold(0, |word, b| word | u32::from(options.reflections.get(4 * w + b).copied().unwrap_or(0)) << (8 * b))),
+         };
+         self.jitter_before = scene.jitter;
+         let push = |layout: vk::PipelineLayout, bytes: &[u8]| unsafe { d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, bytes) };
+--- a/crates/settings/src/lib.rs
++++ b/crates/settings/src/lib.rs
+@@ -1251,6 +1251,22 @@
+ pub const MAX_INTERNAL_SCALE: f32 = 8.0;
+ /// The most times path-traced light may bounce.
+ pub const MAX_BOUNCES: u8 = 4;
++/// (Local patch.) How strong path-traced reflections are on each kind of thing, in percent: 100 as
++/// the path tracer draws them, 0 none, [`MAX_REFLECTION`] as strong as they can be (a mirror).
++/// The order of [`GraphicsSettings::reflections`], with each one's name in the settings menu and
++/// its key.
++pub const MAX_REFLECTION: u8 = 200;
++pub const REFLECTIONS: [(&str, &str); 9] = [
++    ("Characters", "reflections_characters"),
++    ("Fruit", "reflections_fruits"),
++    ("Water", "reflections_water"),
++    ("Mud", "reflections_mud"),
++    ("Crystals", "reflections_crystals"),
++    ("Glass", "reflections_glass"),
++    ("Star bits", "reflections_star_bits"),
++    ("Metal", "reflections_metals"),
++    ("Coins", "reflections_coins"),
++];
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(default)]
+@@ -1309,6 +1325,18 @@
+     pub path_tracing: bool,
+     pub path_tracing_bounces: u8,
+     pub ray_reconstruction: bool,
++    /// (Local patch.) How strong the path-traced reflections are on each kind of thing, in percent
++    /// (see [`REFLECTIONS`]): characters (and what else the game's lights light), fruit, water and
++    /// ice, mud, crystals, glass and bubbles, star bits, metal, coins.
++    pub reflections_characters: u8,
++    pub reflections_fruits: u8,
++    pub reflections_water: u8,
++    pub reflections_mud: u8,
++    pub reflections_crystals: u8,
++    pub reflections_glass: u8,
++    pub reflections_star_bits: u8,
++    pub reflections_metals: u8,
++    pub reflections_coins: u8,
+     // There is no graphics API choice: the PC build renders with Vulkan only. Settings files
+     // written before that still say `api = ...`; the key is ignored when read.
+ }
+@@ -1340,6 +1368,15 @@
+             path_tracing: false,
+             path_tracing_bounces: 2,
+             ray_reconstruction: true,
++            reflections_characters: 100,
++            reflections_fruits: 100,
++            reflections_water: 100,
++            reflections_mud: 100,
++            reflections_crystals: 100,
++            reflections_glass: 100,
++            reflections_star_bits: 100,
++            reflections_metals: 100,
++            reflections_coins: 100,
+         }
+     }
+ }
+@@ -1374,6 +1411,38 @@
+         self.sharpening = self.sharpening.min(100);
+         self.anisotropy = nearest_level(self.anisotropy, &ANISOTROPY_LEVELS);
+         self.path_tracing_bounces = self.path_tracing_bounces.clamp(1, MAX_BOUNCES);
++        for r in self.reflections_mut() {
++            *r = (*r).min(MAX_REFLECTION);
++        }
++    }
++
++    /// (Local patch.) The reflections' strengths, in the order of [`REFLECTIONS`].
++    pub fn reflections(&self) -> [u8; 9] {
++        [
++            self.reflections_characters,
++            self.reflections_fruits,
++            self.reflections_water,
++            self.reflections_mud,
++            self.reflections_crystals,
++            self.reflections_glass,
++            self.reflections_star_bits,
++            self.reflections_metals,
++            self.reflections_coins,
++        ]
++    }
++
++    pub fn reflections_mut(&mut self) -> [&mut u8; 9] {
++        [
++            &mut self.reflections_characters,
++            &mut self.reflections_fruits,
++            &mut self.reflections_water,
++            &mut self.reflections_mud,
++            &mut self.reflections_crystals,
++            &mut self.reflections_glass,
++            &mut self.reflections_star_bits,
++            &mut self.reflections_metals,
++            &mut self.reflections_coins,
++        ]
+     }
+ }
+ 
